@@ -82,6 +82,35 @@ class CatalogSyncTests(unittest.TestCase):
     def test_rejects_changed_schema(self):
         with self.assertRaises(ValueError):
             sync.from_csv(b'id,name\n1,test\n')
+
+    def test_primary_rss_failure_uses_odU_mirror(self):
+        with patch.object(sync, 'get', side_effect=lambda url: (
+            b'<rss><item><link>https://www.gutenberg.org/ebooks/1342</link></item></rss>'
+            if url == sync.ODU_MIRROR_BASE + '/cache/epub/feeds/today.rss'
+            else (_ for _ in ()).throw(HTTPError(url, 503, 'Service Unavailable', {}, None))
+        )):
+            data, source = sync.get_from_sources(sync.RSS_URLS)
+            self.assertEqual(source, sync.ODU_MIRROR_BASE + '/cache/epub/feeds/today.rss')
+            self.assertIn(b'1342', data)
+
+    def test_gutendex_json_is_converted_to_catalog_record(self):
+        results = [{
+            'id': number,
+            'title': f'Book {number}',
+            'authors': [{'name': 'Author'}],
+            'languages': ['en'],
+            'subjects': ['Fiction'],
+            'bookshelves': [{'name': 'Category: Fiction'}],
+            'copyright': False,
+            'formats': {'application/epub+zip': f'https://example.org/{number}.epub'}
+        } for number in list(range(1, 1001)) + [1342]]
+        payload = json.dumps({'results': results, 'next': None}).encode('utf-8')
+        with patch.object(sync, 'get', return_value=payload):
+            records = sync.from_gutendex()
+        self.assertEqual(len(records), 1001)
+        self.assertEqual(records[1342]['languages'], ['en'])
+        self.assertEqual(records[1342]['assets']['epub'], 'https://example.org/1342.epub')
+
     def test_rdf_preserves_languages_rights_and_creator(self):
         xml = '''<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#" xmlns:pgterms="http://www.gutenberg.org/2009/pgterms/" xmlns:dcterms="http://purl.org/dc/terms/"><pgterms:ebook rdf:about="ebooks/1342"><dcterms:title>Pride and Prejudice</dcterms:title><dcterms:creator><pgterms:agent><pgterms:name>Austen, Jane</pgterms:name></pgterms:agent></dcterms:creator><dcterms:language><rdf:Description><rdf:value>en</rdf:value></rdf:Description></dcterms:language><dcterms:rights>Public domain in the USA.</dcterms:rights></pgterms:ebook></rdf:RDF>'''
         number, record = sync.from_rdf(xml.encode())

@@ -8,8 +8,20 @@ from urllib.error import HTTPError, URLError
 import time
 import xml.etree.ElementTree as ET
 
-CSV_URL = 'https://www.gutenberg.org/cache/epub/feeds/pg_catalog.csv'
-RSS_URL = 'https://www.gutenberg.org/cache/epub/feeds/today.rss'
+PRIMARY_BASE = 'https://www.gutenberg.org'
+ODU_MIRROR_BASE = 'https://mirror.cs.odu.edu/gutenberg'
+GUTENDEX_URL = 'https://gutendex.com/books/'
+CSV_URL = PRIMARY_BASE + '/cache/epub/feeds/pg_catalog.csv'
+RSS_URL = PRIMARY_BASE + '/cache/epub/feeds/today.rss'
+CSV_URLS = [
+    CSV_URL,
+    ODU_MIRROR_BASE + '/cache/epub/feeds/pg_catalog.csv',
+]
+RSS_URLS = [
+    RSS_URL,
+    ODU_MIRROR_BASE + '/cache/epub/feeds/today.rss',
+]
+RDF_BASES = [PRIMARY_BASE, ODU_MIRROR_BASE]
 NS = {'pg': 'http://www.gutenberg.org/2009/pgterms/', 'dc': 'http://purl.org/dc/terms/', 'rdf': 'http://www.w3.org/1999/02/22-rdf-syntax-ns#'}
 
 def digest(value):
@@ -38,6 +50,49 @@ def get(url):
                 raise
         time.sleep(2 ** attempt)
 
+def get_from_sources(urls):
+    for url in urls:
+        try:
+            return get(url), url
+        except (HTTPError, URLError, TimeoutError, OSError, ValueError):
+            continue
+    raise URLError('All catalog sources unavailable')
+
+def from_gutendex(page_url=GUTENDEX_URL):
+    records = {}
+    next_url = page_url
+    while next_url:
+        payload = json.loads(get(next_url).decode('utf-8'))
+        for book in payload.get('results', []):
+            number = int(book['id'])
+            formats = book.get('formats') or {}
+            assets = {}
+            for mime, url in formats.items():
+                if mime.startswith('application/epub'):
+                    assets['epub'] = url
+                elif mime.startswith('text/plain'):
+                    assets['txt'] = url
+                elif mime.startswith('application/rdf'):
+                    assets['rdf'] = url
+            records[number] = {
+                'externalId': str(number),
+                'origin': 'gutenberg',
+                'providerId': 'gutenberg-catalog',
+                'title': re.sub(r'\s+', ' ', book.get('title') or '').strip(),
+                'authors': [person.get('name', '').strip() for person in book.get('authors', []) if person.get('name', '').strip()],
+                'languages': book.get('languages') or [],
+                'subjects': book.get('subjects') or [],
+                'bookshelves': [shelf.get('name', '').strip() for shelf in book.get('bookshelves', []) if shelf.get('name', '').strip()],
+                'classification': [],
+                'releaseDate': '',
+                'rights': 'Public domain in the USA.' if book.get('copyright') is False else None,
+                'assets': assets,
+            }
+        next_url = payload.get('next')
+    if len(records) < 1000:
+        raise ValueError('Incomplete Gutendex catalog')
+    return records
+
 def split(value):
     return [v.strip() for v in (value or '').split(';') if v.strip()]
 
@@ -59,7 +114,7 @@ def from_csv(data):
             'releaseDate': row['Issued'], 'rights': None, 'assets': {}}
     return result
 
-def from_rdf(data):
+def from_rdf(data, base_url=PRIMARY_BASE):
     root = ET.fromstring(data)
     book = root.find('pg:ebook', NS)
     if book is None:
@@ -76,7 +131,7 @@ def from_rdf(data):
         'subjects': values('dc:subject/rdf:Description/rdf:value'),
         'bookshelves': values('pg:bookshelf/rdf:Description/rdf:value'), 'classification': [],
         'releaseDate': next(iter(values('dc:issued')), ''), 'rights': next(iter(values('dc:rights')), None),
-        'assets': {'rdf': f'https://www.gutenberg.org/cache/epub/{number}/pg{number}.rdf'}}
+        'assets': {'rdf': f'{base_url}/cache/epub/{number}/pg{number}.rdf'}}
 
 def write(root, name, value):
     path = root / name
@@ -150,32 +205,60 @@ def main():
     root = Path(args.root).resolve() / 'metadata'
     previous_path = root / 'manifest.json'
     previous = json.loads(previous_path.read_text('utf-8')) if previous_path.exists() else None
+    active_provider = 'gutenberg-catalog'
     if args.mode == 'incremental' and previous:
         records = {}
         for path in (root / previous['version'] / 'editions').glob('*.json'):
             for number, record in json.loads(path.read_text('utf-8')).items():
                 records[int(number)] = {k: v for k, v in record.items() if k not in ['id', 'canonicalId', 'sourceEditionId', 'metadataHash']}
         try:
-            feed = ET.fromstring(get(RSS_URL))
+            feed_data, rss_url = get_from_sources(RSS_URLS)
+            feed = ET.fromstring(feed_data)
             ids = sorted({int(m) for item in feed.iter() if item.text for m in re.findall(r'/ebooks/(\d+)', item.text)})
             if len(ids) > 1000:
                 raise ValueError('Unexpected incremental feed size')
             for number in ids:
-                _, record = from_rdf(get(f'https://www.gutenberg.org/cache/epub/{number}/pg{number}.rdf'))
+                rdf_record = None
+                for base_url in RDF_BASES:
+                    try:
+                        rdf_data = get(f'{base_url}/cache/epub/{number}/pg{number}.rdf')
+                        _, rdf_record = from_rdf(rdf_data, base_url)
+                        break
+                    except (HTTPError, URLError, TimeoutError, OSError, ET.ParseError, ValueError):
+                        continue
+                if rdf_record is None:
+                    raise URLError(f'RDF unavailable for eBook {number}')
+                record = rdf_record
                 if record is not None:
                     if not record['title'] or not record['languages']:
                         raise ValueError('Incomplete RDF metadata')
                     records[number] = record
                 time.sleep(2)
-        except (HTTPError, URLError):
-            records = from_csv(Path(args.csv).read_bytes() if args.csv else get(CSV_URL))
+        except (HTTPError, URLError, TimeoutError, OSError, ET.ParseError, ValueError):
+            if args.csv:
+                records = from_csv(Path(args.csv).read_bytes())
+            else:
+                try:
+                    csv_data, csv_url = get_from_sources(CSV_URLS)
+                    records = from_csv(csv_data)
+                except (HTTPError, URLError, TimeoutError, OSError, ValueError):
+                    records = from_gutendex()
+                    active_provider = 'gutendex'
             for path in (root / previous['version'] / 'editions').glob('*.json'):
                 for number, old in json.loads(path.read_text('utf-8')).items():
                     new = records.get(int(number))
                     if new and all(new[k] == old.get(k) for k in ['title', 'authors', 'languages']):
                         new['rights'], new['assets'] = old.get('rights'), old.get('assets', {})
     else:
-        records = from_csv(Path(args.csv).read_bytes() if args.csv else get(CSV_URL))
+        if args.csv:
+            records = from_csv(Path(args.csv).read_bytes())
+        else:
+            try:
+                csv_data, csv_url = get_from_sources(CSV_URLS)
+                records = from_csv(csv_data)
+            except (HTTPError, URLError, TimeoutError, OSError, ValueError):
+                records = from_gutendex()
+                active_provider = 'gutendex'
         # Preserve richer RDF fields when the CSV record itself did not change.
         if previous:
             for path in (root / previous['version'] / 'editions').glob('*.json'):
@@ -196,8 +279,8 @@ def main():
     totals = json.loads(completion.read_text('utf-8')) if completion.exists() else build(records, target, aliases)
     manifest = {k: totals[k] for k in ['totalBooks', 'canonicalBooks', 'authors', 'shelves']}
     manifest.update(schemaVersion=1, version=version, syncedAt=datetime.now(timezone.utc).isoformat(), mode=args.mode,
-                    providers=[{'id': 'gutenberg-catalog', 'origin': 'gutenberg', 'enabled': True, 'priority': 100, 'metadata': 'csv+rdf', 'fullSync': 'weekly', 'incrementalSync': 'daily-rss-rdf'},
-                               {'id': 'gutendex', 'origin': 'gutenberg', 'enabled': False, 'priority': 50, 'metadata': 'json', 'reason': 'optional adapter; not required for catalog availability'}])
+                    providers=[{'id': 'gutenberg-catalog', 'origin': 'gutenberg', 'enabled': active_provider == 'gutenberg-catalog', 'priority': 100, 'metadata': 'csv+rdf', 'mirrors': RDF_BASES, 'fullSync': 'weekly', 'incrementalSync': 'daily-rss-rdf'},
+                               {'id': 'gutendex', 'origin': 'gutenberg', 'enabled': active_provider == 'gutendex', 'priority': 50, 'metadata': 'json', 'reason': 'Project Gutenberg-compatible fallback'}])
     # Files land first; manifest is published in the same Git commit. Failed builds never switch readers.
     root.mkdir(parents=True, exist_ok=True)
     tmp = root / 'manifest.tmp'
