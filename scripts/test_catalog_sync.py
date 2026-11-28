@@ -1,4 +1,6 @@
 import importlib.util, json, tempfile, unittest
+from unittest.mock import patch
+from urllib.error import HTTPError
 from pathlib import Path
 spec = importlib.util.spec_from_file_location('sync_catalog', Path(__file__).with_name('sync_catalog.py'))
 sync = importlib.util.module_from_spec(spec)
@@ -33,7 +35,6 @@ class CatalogSyncTests(unittest.TestCase):
             self.assertEqual(original, {p.relative_to(output).as_posix(): p.read_bytes() for p in output.rglob('*.json')})
 
     def test_failed_build_keeps_active_manifest(self):
-        from unittest.mock import patch
         with tempfile.TemporaryDirectory() as root:
             metadata = Path(root) / 'metadata'
             metadata.mkdir()
@@ -46,6 +47,37 @@ class CatalogSyncTests(unittest.TestCase):
                 with self.assertRaises(RuntimeError):
                     sync.main()
             self.assertEqual(json.loads(manifest.read_text()), active)
+
+    def test_incremental_sync_falls_back_to_csv_when_rss_is_unavailable(self):
+        with tempfile.TemporaryDirectory() as root:
+            metadata = Path(root) / 'metadata'
+            edition = metadata / ('v-' + 'a' * 20) / 'editions'
+            edition.mkdir(parents=True)
+            (edition / '0.json').write_text(json.dumps({
+                '1': {'title': 'Book 1', 'authors': ['Author'], 'languages': ['en'],
+                      'rights': 'Public domain', 'assets': {'rdf': 'old'}}
+            }), encoding='utf-8')
+            manifest = metadata / 'manifest.json'
+            manifest.write_text(json.dumps({
+                'schemaVersion': 1, 'version': 'v-' + 'a' * 20,
+                'totalBooks': 1000, 'canonicalBooks': 1000, 'authors': 1, 'shelves': 1
+            }), encoding='utf-8')
+            csv_data = ('Text#,Type,Issued,Title,Language,Authors,Subjects,LoCC,Bookshelves\n' +
+                        ''.join(f'{number},Text,2000-01-01,Book {number},en,Author,Novel,P,Category: Novels\n'
+                                for number in range(1, 1001))).encode('utf-8')
+
+            def unavailable(url):
+                if url == sync.RSS_URL:
+                    raise HTTPError(url, 503, 'Service Unavailable', {}, None)
+                return csv_data
+
+            with patch('sys.argv', ['sync', '--root', root, '--mode', 'incremental']), patch.object(sync, 'get', side_effect=unavailable), patch.object(sync, 'build', return_value={
+                'totalBooks': 1000, 'canonicalBooks': 1000, 'authors': 1, 'shelves': 1
+            }) as build:
+                sync.main()
+            records = build.call_args.args[0]
+            self.assertEqual(records[1]['rights'], 'Public domain')
+            self.assertEqual(records[1]['assets'], {'rdf': 'old'})
 
     def test_rejects_changed_schema(self):
         with self.assertRaises(ValueError):

@@ -4,6 +4,8 @@ from collections import defaultdict
 from datetime import datetime, timezone
 from pathlib import Path
 from urllib.request import Request, urlopen
+from urllib.error import HTTPError, URLError
+import time
 import xml.etree.ElementTree as ET
 
 CSV_URL = 'https://www.gutenberg.org/cache/epub/feeds/pg_catalog.csv'
@@ -21,11 +23,20 @@ def tokens(text):
     return set(re.findall(r'[a-z0-9]{2,}|[\u3400-\u9fff]', text))
 
 def get(url):
-    with urlopen(Request(url, headers={'User-Agent': 'Slowread-Catalog/1.0 (metadata sync)'}), timeout=120) as r:
-        data = r.read(80_000_001)
-        if len(data) > 80_000_000:
-            raise ValueError('Upstream catalog exceeds size limit')
-        return data
+    for attempt in range(5):
+        try:
+            with urlopen(Request(url, headers={'User-Agent': 'Slowread-Catalog/1.0 (metadata sync)'}), timeout=120) as r:
+                data = r.read(80_000_001)
+                if len(data) > 80_000_000:
+                    raise ValueError('Upstream catalog exceeds size limit')
+                return data
+        except HTTPError as error:
+            if error.code not in {408, 429, 500, 502, 503, 504} or attempt == 4:
+                raise
+        except URLError:
+            if attempt == 4:
+                raise
+        time.sleep(2 ** attempt)
 
 def split(value):
     return [v.strip() for v in (value or '').split(';') if v.strip()]
@@ -144,18 +155,25 @@ def main():
         for path in (root / previous['version'] / 'editions').glob('*.json'):
             for number, record in json.loads(path.read_text('utf-8')).items():
                 records[int(number)] = {k: v for k, v in record.items() if k not in ['id', 'canonicalId', 'sourceEditionId', 'metadataHash']}
-        feed = ET.fromstring(get(RSS_URL))
-        ids = sorted({int(m) for item in feed.iter() if item.text for m in re.findall(r'/ebooks/(\d+)', item.text)})
-        if len(ids) > 1000:
-            raise ValueError('Unexpected incremental feed size')
-        import time
-        for number in ids:
-            _, record = from_rdf(get(f'https://www.gutenberg.org/cache/epub/{number}/pg{number}.rdf'))
-            if record is not None:
-                if not record['title'] or not record['languages']:
-                    raise ValueError('Incomplete RDF metadata')
-                records[number] = record
-            time.sleep(2)
+        try:
+            feed = ET.fromstring(get(RSS_URL))
+            ids = sorted({int(m) for item in feed.iter() if item.text for m in re.findall(r'/ebooks/(\d+)', item.text)})
+            if len(ids) > 1000:
+                raise ValueError('Unexpected incremental feed size')
+            for number in ids:
+                _, record = from_rdf(get(f'https://www.gutenberg.org/cache/epub/{number}/pg{number}.rdf'))
+                if record is not None:
+                    if not record['title'] or not record['languages']:
+                        raise ValueError('Incomplete RDF metadata')
+                    records[number] = record
+                time.sleep(2)
+        except (HTTPError, URLError):
+            records = from_csv(Path(args.csv).read_bytes() if args.csv else get(CSV_URL))
+            for path in (root / previous['version'] / 'editions').glob('*.json'):
+                for number, old in json.loads(path.read_text('utf-8')).items():
+                    new = records.get(int(number))
+                    if new and all(new[k] == old.get(k) for k in ['title', 'authors', 'languages']):
+                        new['rights'], new['assets'] = old.get('rights'), old.get('assets', {})
     else:
         records = from_csv(Path(args.csv).read_bytes() if args.csv else get(CSV_URL))
         # Preserve richer RDF fields when the CSV record itself did not change.
