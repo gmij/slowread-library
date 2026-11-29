@@ -100,7 +100,7 @@ class CatalogSyncTests(unittest.TestCase):
             'authors': [{'name': 'Author'}],
             'languages': ['en'],
             'subjects': ['Fiction'],
-            'bookshelves': [{'name': 'Category: Fiction'}],
+            'bookshelves': ['Category: Fiction'],
             'copyright': False,
             'formats': {'application/epub+zip': f'https://example.org/{number}.epub'}
         } for number in list(range(1, 1001)) + [1342]]
