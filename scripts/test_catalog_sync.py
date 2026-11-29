@@ -48,6 +48,30 @@ class CatalogSyncTests(unittest.TestCase):
                     sync.main()
             self.assertEqual(json.loads(manifest.read_text()), active)
 
+    def test_all_full_sources_unavailable_keeps_active_manifest(self):
+        with tempfile.TemporaryDirectory() as root:
+            metadata = Path(root) / 'metadata'
+            edition = metadata / ('v-' + 'a' * 20) / 'editions'
+            edition.mkdir(parents=True)
+            (edition / '0.json').write_text(json.dumps({
+                '1': {'title': 'Book 1', 'authors': ['Author'], 'languages': ['en']}
+            }), encoding='utf-8')
+            manifest = metadata / 'manifest.json'
+            active = {
+                'schemaVersion': 1, 'version': 'v-' + 'a' * 20,
+                'totalBooks': 1000, 'canonicalBooks': 1000,
+                'authors': 1, 'shelves': 1
+            }
+            manifest.write_text(json.dumps(active), encoding='utf-8')
+
+            with patch('sys.argv', ['sync', '--root', root, '--mode', 'full']), \
+                 patch.object(sync, 'get_from_sources', side_effect=TimeoutError('network unavailable')), \
+                 patch.object(sync, 'from_gutendex', side_effect=TimeoutError('Gutendex timeout')), \
+                 patch.object(sync, 'build', side_effect=AssertionError('should not build')):
+                sync.main()
+
+            self.assertEqual(json.loads(manifest.read_text()), active)
+
     def test_incremental_sync_falls_back_to_csv_when_rss_is_unavailable(self):
         with tempfile.TemporaryDirectory() as root:
             metadata = Path(root) / 'metadata'

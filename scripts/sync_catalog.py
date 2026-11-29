@@ -48,6 +48,9 @@ def get(url):
         except URLError:
             if attempt == 4:
                 raise
+        except TimeoutError:
+            if attempt == 4:
+                raise
         time.sleep(2 ** attempt)
 
 def get_from_sources(urls):
@@ -252,8 +255,12 @@ def main():
                     csv_data, csv_url = get_from_sources(CSV_URLS)
                     records = from_csv(csv_data)
                 except (HTTPError, URLError, TimeoutError, OSError, ValueError):
-                    records = from_gutendex()
-                    active_provider = 'gutendex'
+                    try:
+                        records = from_gutendex()
+                        active_provider = 'gutendex'
+                    except (HTTPError, URLError, TimeoutError, OSError, ValueError):
+                        print(json.dumps(previous, ensure_ascii=False))
+                        return
             for path in (root / previous['version'] / 'editions').glob('*.json'):
                 for number, old in json.loads(path.read_text('utf-8')).items():
                     new = records.get(int(number))
@@ -267,8 +274,14 @@ def main():
                 csv_data, csv_url = get_from_sources(CSV_URLS)
                 records = from_csv(csv_data)
             except (HTTPError, URLError, TimeoutError, OSError, ValueError):
-                records = from_gutendex()
-                active_provider = 'gutendex'
+                try:
+                    records = from_gutendex()
+                    active_provider = 'gutendex'
+                except (HTTPError, URLError, TimeoutError, OSError, ValueError):
+                    if previous:
+                        print(json.dumps(previous, ensure_ascii=False))
+                        return
+                    raise
         # Preserve richer RDF fields when the CSV record itself did not change.
         if previous:
             for path in (root / previous['version'] / 'editions').glob('*.json'):
