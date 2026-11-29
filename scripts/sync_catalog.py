@@ -74,15 +74,25 @@ def from_gutendex(page_url=GUTENDEX_URL):
                     assets['txt'] = url
                 elif mime.startswith('application/rdf'):
                     assets['rdf'] = url
+            authors = []
+            for person in book.get('authors', []) or []:
+                name = person.get('name', '').strip() if isinstance(person, dict) else str(person).strip()
+                if name:
+                    authors.append(name)
+            bookshelves = []
+            for shelf in book.get('bookshelves', []) or []:
+                name = shelf.get('name', '').strip() if isinstance(shelf, dict) else str(shelf).strip()
+                if name:
+                    bookshelves.append(name)
             records[number] = {
                 'externalId': str(number),
                 'origin': 'gutenberg',
                 'providerId': 'gutenberg-catalog',
                 'title': re.sub(r'\s+', ' ', book.get('title') or '').strip(),
-                'authors': [person.get('name', '').strip() for person in book.get('authors', []) if person.get('name', '').strip()],
+                'authors': authors,
                 'languages': book.get('languages') or [],
                 'subjects': book.get('subjects') or [],
-                'bookshelves': [shelf.get('name', '').strip() for shelf in book.get('bookshelves', []) if shelf.get('name', '').strip()],
+                'bookshelves': bookshelves,
                 'classification': [],
                 'releaseDate': '',
                 'rights': 'Public domain in the USA.' if book.get('copyright') is False else None,
